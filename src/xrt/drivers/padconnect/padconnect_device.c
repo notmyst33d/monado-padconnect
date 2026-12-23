@@ -9,7 +9,6 @@
  * @ingroup drv_padconnect
  */
 
-#include "math/m_api.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_tracking.h"
@@ -36,6 +35,13 @@
 #define PACKET_TYPE_LATENCY 2
 #define PACKET_TYPE_IMU 3
 
+#define INPUT_A (0x1000)
+#define INPUT_B (0x2000)
+#define INPUT_LT (7)
+#define INPUT_RT (9)
+#define INPUT_LB (0x0100)
+#define INPUT_RB (0x0200)
+
 DEBUG_GET_ONCE_LOG_OPTION(padconnect_log, "PADCONNECT_LOG", U_LOGGING_WARN)
 
 #define PADCONNECT_TRACE(d, ...) U_LOG_XDEV_IFL_T(&d->base, d->log_level, __VA_ARGS__)
@@ -46,8 +52,13 @@ DEBUG_GET_ONCE_LOG_OPTION(padconnect_log, "PADCONNECT_LOG", U_LOGGING_WARN)
 
 enum padconnect_input_index
 {
-	PADCONNECT_INDEX_PRIMARY = 0,
-	PADCONNECT_INDEX_SECONDARY,
+	PADCONNECT_INDEX_AIM_POSE = 0,
+	PADCONNECT_INDEX_GRIP_POSE,
+	PADCONNECT_INDEX_SQUEEZE,
+	PADCONNECT_INDEX_TRIGGER,
+	PADCONNECT_INDEX_A_BUTTON,
+	PADCONNECT_INDEX_B_BUTTON,
+	PADCONNECT_INDEX_THUMBSTICK,
 };
 
 #pragma pack(1)
@@ -223,6 +234,20 @@ padconnect_handle_input_packet(struct padconnect_device *device,
                                struct padconnect_input_packet *packet,
                                struct sockaddr_in *peer)
 {
+	device->base.inputs[PADCONNECT_INDEX_SQUEEZE].value.vec1.x =
+	    device->is_left_hand ? (packet->button_mask & INPUT_LB) != 0 : (packet->button_mask & INPUT_RB) != 0;
+
+	device->base.inputs[PADCONNECT_INDEX_TRIGGER].value.vec1.x =
+	    (float)(device->is_left_hand ? packet->left_trigger : packet->right_trigger) / 255.0f;
+
+	device->base.inputs[PADCONNECT_INDEX_A_BUTTON].value.boolean = (packet->button_mask & INPUT_A) != 0;
+	device->base.inputs[PADCONNECT_INDEX_B_BUTTON].value.boolean = (packet->button_mask & INPUT_B) != 0;
+
+	device->base.inputs[PADCONNECT_INDEX_THUMBSTICK].value.vec2.x =
+	    (float)(device->is_left_hand ? packet->left_stick_x : packet->right_stick_x) / 32768.0f;
+	device->base.inputs[PADCONNECT_INDEX_THUMBSTICK].value.vec2.y =
+	    (float)(device->is_left_hand ? packet->left_stick_y : packet->right_stick_y) / 32768.0f;
+
 	// PadConnect app expects to receive latency reports or else it breaks :(
 	struct padconnect_latency_packet latency_packet = {
 	    .packet_type = PACKET_TYPE_LATENCY,
@@ -325,12 +350,12 @@ padconnect_get_fusion_pose(struct padconnect_device *device,
                            enum xrt_input_name name,
                            struct xrt_space_relation *out_relation)
 {
-	struct xrt_vec3 rotation = {1.5707963267948966, 0.0, 0.0};
-	struct xrt_quat rotation_quat = {0};
-	struct xrt_quat output_quat = {0};
-	math_quat_from_euler_angles(&rotation, &rotation_quat);
-	math_quat_rotate(&device->fusion.rot, &rotation_quat, &output_quat);
-	out_relation->pose.orientation = output_quat;
+	// struct xrt_vec3 rotation = {1.5707963267948966, 0.0, 0.0};
+	// struct xrt_quat rotation_quat = {0};
+	// struct xrt_quat output_quat = {0};
+	// math_quat_from_euler_angles(&rotation, &rotation_quat);
+	// math_quat_rotate(&device->fusion.rot, &rotation_quat, &output_quat);
+	out_relation->pose.orientation = device->fusion.rot;
 	out_relation->relation_flags = (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
 	                                                               XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
 	return XRT_SUCCESS;
@@ -360,14 +385,13 @@ padconnect_device_update_inputs(struct xrt_device *xdev)
 
 	os_mutex_lock(&device->lock);
 
-	device->base.inputs[0].timestamp = now;
-	device->base.inputs[1].timestamp = now;
-	device->base.inputs[2].timestamp = now;
-	device->base.inputs[3].timestamp = now;
-	device->base.inputs[4].timestamp = now;
-	device->base.inputs[5].timestamp = now;
-	device->base.inputs[6].timestamp = now;
-	device->base.inputs[7].timestamp = now;
+	device->base.inputs[PADCONNECT_INDEX_AIM_POSE].timestamp = now;
+	device->base.inputs[PADCONNECT_INDEX_GRIP_POSE].timestamp = now;
+	device->base.inputs[PADCONNECT_INDEX_SQUEEZE].timestamp = now;
+	device->base.inputs[PADCONNECT_INDEX_TRIGGER].timestamp = now;
+	device->base.inputs[PADCONNECT_INDEX_A_BUTTON].timestamp = now;
+	device->base.inputs[PADCONNECT_INDEX_B_BUTTON].timestamp = now;
+	device->base.inputs[PADCONNECT_INDEX_THUMBSTICK].timestamp = now;
 
 	os_mutex_unlock(&device->lock);
 
@@ -389,19 +413,19 @@ struct xrt_device *
 padconnect_device_create(int is_left_hand)
 {
 	enum u_device_alloc_flags flags = (enum u_device_alloc_flags)(U_DEVICE_ALLOC_TRACKING_NONE);
-	struct padconnect_device *device = U_DEVICE_ALLOCATE(struct padconnect_device, flags, 8, 0);
+	struct padconnect_device *device = U_DEVICE_ALLOCATE(struct padconnect_device, flags, 7, 0);
 
-	device->base.name = XRT_DEVICE_INDEX_CONTROLLER;
+	device->base.name = XRT_DEVICE_TOUCH_CONTROLLER_QUEST_2;
 	device->base.destroy = padconnect_device_destroy;
 	device->base.update_inputs = padconnect_device_update_inputs;
 	device->base.get_tracked_pose = padconnect_device_get_tracked_pose;
-	device->base.inputs[PADCONNECT_PRIMARY].name = XRT_INPUT_INDEX_GRIP_POSE;
-	device->base.inputs[1].name = XRT_INPUT_DAYDREAM_TOUCHPAD_CLICK;
-	device->base.inputs[2].name = XRT_INPUT_DAYDREAM_BAR_CLICK;
-	device->base.inputs[3].name = XRT_INPUT_DAYDREAM_CIRCLE_CLICK;
-	device->base.inputs[4].name = XRT_INPUT_DAYDREAM_VOLDN_CLICK;
-	device->base.inputs[5].name = XRT_INPUT_DAYDREAM_VOLUP_CLICK;
-	device->base.inputs[6].name = XRT_INPUT_DAYDREAM_TOUCHPAD;
+	device->base.inputs[PADCONNECT_INDEX_AIM_POSE].name = XRT_INPUT_TOUCH_AIM_POSE;
+	device->base.inputs[PADCONNECT_INDEX_GRIP_POSE].name = XRT_INPUT_TOUCH_GRIP_POSE;
+	device->base.inputs[PADCONNECT_INDEX_SQUEEZE].name = XRT_INPUT_TOUCH_SQUEEZE_VALUE;
+	device->base.inputs[PADCONNECT_INDEX_TRIGGER].name = XRT_INPUT_TOUCH_TRIGGER_VALUE;
+	device->base.inputs[PADCONNECT_INDEX_A_BUTTON].name = XRT_INPUT_TOUCH_A_CLICK;
+	device->base.inputs[PADCONNECT_INDEX_B_BUTTON].name = XRT_INPUT_TOUCH_B_CLICK;
+	device->base.inputs[PADCONNECT_INDEX_THUMBSTICK].name = XRT_INPUT_TOUCH_THUMBSTICK;
 
 	device->is_left_hand = is_left_hand;
 	snprintf(device->base.str, XRT_DEVICE_NAME_LEN, "PadConnect %s", device->is_left_hand ? "Left" : "Right");
