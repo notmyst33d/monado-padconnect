@@ -1,0 +1,432 @@
+// Copyright 2019-2020, Collabora, Ltd.
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  TODO.
+ * @author Pete Black <pete.black@collabora.com>
+ * @author Jakob Bornecrantz <jakob@collabora.com>
+ * @author Myst33d <myst33d@gmail.com>
+ * @ingroup drv_padconnect
+ */
+
+#include "math/m_api.h"
+#include "xrt/xrt_defines.h"
+#include "xrt/xrt_device.h"
+#include "xrt/xrt_tracking.h"
+
+#include "os/os_time.h"
+#include "os/os_threading.h"
+
+#include "math/m_imu_3dof.h"
+
+#include "util/u_debug.h"
+#include "util/u_device.h"
+#include "util/u_logging.h"
+
+#include "padconnect_interface.h"
+
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <assert.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define PACKET_TYPE_INPUT 0
+#define PACKET_TYPE_LATENCY 2
+#define PACKET_TYPE_IMU 3
+
+DEBUG_GET_ONCE_LOG_OPTION(padconnect_log, "PADCONNECT_LOG", U_LOGGING_WARN)
+
+#define PADCONNECT_TRACE(d, ...) U_LOG_XDEV_IFL_T(&d->base, d->log_level, __VA_ARGS__)
+#define PADCONNECT_DEBUG(d, ...) U_LOG_XDEV_IFL_D(&d->base, d->log_level, __VA_ARGS__)
+#define PADCONNECT_INFO(d, ...) U_LOG_XDEV_IFL_I(&d->base, d->log_level, __VA_ARGS__)
+#define PADCONNECT_WARN(d, ...) U_LOG_XDEV_IFL_W(&d->base, d->log_level, __VA_ARGS__)
+#define PADCONNECT_ERROR(d, ...) U_LOG_XDEV_IFL_E(&d->base, d->log_level, __VA_ARGS__)
+
+enum padconnect_input_index
+{
+	PADCONNECT_INDEX_PRIMARY = 0,
+	PADCONNECT_INDEX_SECONDARY,
+};
+
+#pragma pack(1)
+struct padconnect_input_packet
+{
+	uint8_t packet_type;
+	uint16_t button_mask;
+	int16_t left_stick_x;
+	int16_t left_stick_y;
+	int16_t right_stick_x;
+	int16_t right_stick_y;
+	uint8_t left_trigger;
+	uint8_t right_trigger;
+	int64_t timestamp_ns;
+};
+
+#pragma pack(1)
+struct padconnect_latency_packet
+{
+	uint8_t packet_type;
+	int64_t sent_timestamp_ns;
+	int64_t now_timestamp_ns;
+};
+
+#pragma pack(1)
+struct padconnect_imu_packet
+{
+	uint8_t packet_type;
+	struct xrt_vec3 accelerometer_data;
+	struct xrt_vec3 gyroscope_data;
+	int64_t timestamp_ns;
+};
+
+struct padconnect_device
+{
+	struct xrt_device base;
+	struct os_thread_helper thread_helper;
+
+	int socket_fd;
+	int is_left_hand;
+
+	int64_t last_packet_timestamp_ns;
+
+	struct os_mutex lock;
+	struct m_imu_3dof fusion;
+
+	enum u_logging_level log_level;
+};
+
+struct string_part
+{
+	char *start;
+	char *end;
+};
+
+static int
+split_string(char *s, char delim, struct string_part *parts, size_t parts_len)
+{
+	struct string_part current_part = {.start = s, .end = s};
+	size_t parts_index = 0;
+	size_t parts_count = 1;
+	while (*s != 0) {
+		if (*s == delim) {
+			if (parts_index < parts_len) {
+				parts[parts_index].start = current_part.start;
+				parts[parts_index].end = current_part.end;
+				parts_index++;
+			}
+			current_part.start = s + 1;
+			current_part.end = s;
+			parts_count++;
+		}
+		current_part.end++;
+		s++;
+	}
+	if (parts_index < parts_len) {
+		parts[parts_index].start = current_part.start;
+		parts[parts_index].end = current_part.end;
+	}
+	return parts_count;
+}
+
+static int
+padconnect_discover(int required_features, unsigned short connect_to_port)
+{
+	int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (socket_fd < 0) {
+		return 0;
+	}
+
+	struct sockaddr_in bind_addr = {0};
+	bind_addr.sin_family = AF_INET;
+	bind_addr.sin_addr.s_addr = 0;
+	bind_addr.sin_port = htons(8083);
+
+	int err = bind(socket_fd, (const struct sockaddr *)&bind_addr, sizeof(struct sockaddr_in));
+	if (err == -1) {
+		close(socket_fd);
+		return 0;
+	}
+
+	struct timeval sockopt_timeout = {0};
+	sockopt_timeout.tv_sec = 1;
+	err = setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &sockopt_timeout, sizeof(sockopt_timeout));
+	if (err != 0) {
+		close(socket_fd);
+		return 0;
+	}
+
+	struct timespec start = {0}, current = {0};
+	clock_gettime(CLOCK_REALTIME, &start);
+	clock_gettime(CLOCK_REALTIME, &current);
+
+	while (err != EAGAIN && current.tv_sec - start.tv_sec < 1) {
+		char buffer[64] = {0};
+		struct sockaddr_in recv_addr = {0};
+		socklen_t recv_addr_len = sizeof(recv_addr);
+		err = recvfrom(socket_fd, &buffer, sizeof(buffer), 0, (struct sockaddr *)&recv_addr, &recv_addr_len);
+		if (err == -1) {
+			err = errno;
+			continue;
+		}
+
+		struct string_part parts[3];
+		int part_count = split_string(buffer, ':', parts, 3);
+		if (part_count != 3) {
+			continue;
+		}
+
+		int version = 0, features = 0;
+		version = strtol(parts[1].start, &parts[1].end, 10);
+		features = strtol(parts[2].start, &parts[2].end, 10);
+
+		if (version < 2 || (features & required_features) != required_features) {
+			continue;
+		}
+
+		char buf[257] = {0};
+		int size = snprintf(buf, 256, "PADCONNECT_HERE:%d:2:%d", connect_to_port, features & required_features);
+		sendto(socket_fd, buf, size, 0, (const struct sockaddr *)&recv_addr, sizeof(recv_addr));
+
+		close(socket_fd);
+		return 1;
+	}
+
+	close(socket_fd);
+
+	return 0;
+}
+
+static inline struct padconnect_device *
+padconnect_device(struct xrt_device *xdev)
+{
+	return (struct padconnect_device *)xdev;
+}
+
+static void
+padconnect_handle_imu_packet(struct padconnect_device *device, struct padconnect_imu_packet *packet)
+{
+	os_mutex_lock(&device->lock);
+
+	// Copying because packet access is unaligned
+	struct xrt_vec3 accelerometer_data = packet->accelerometer_data;
+	struct xrt_vec3 gyroscope_data = packet->gyroscope_data;
+
+	m_imu_3dof_update(&device->fusion, packet->timestamp_ns, &accelerometer_data, &gyroscope_data);
+
+	os_mutex_unlock(&device->lock);
+}
+
+static void
+padconnect_handle_input_packet(struct padconnect_device *device,
+                               struct padconnect_input_packet *packet,
+                               struct sockaddr_in *peer)
+{
+	// PadConnect app expects to receive latency reports or else it breaks :(
+	struct padconnect_latency_packet latency_packet = {
+	    .packet_type = PACKET_TYPE_LATENCY,
+	    .sent_timestamp_ns = packet->timestamp_ns,
+	    .now_timestamp_ns = os_realtime_get_ns(),
+	};
+
+	sendto(device->socket_fd, &latency_packet, sizeof(struct padconnect_latency_packet), 0,
+	       (const struct sockaddr *)peer, sizeof(struct sockaddr_in));
+}
+
+static void *
+padconnect_run_thread(void *ptr)
+{
+	struct padconnect_device *device = (struct padconnect_device *)ptr;
+
+	device->socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (device->socket_fd == -1) {
+		PADCONNECT_ERROR(device, "Cannot create socket");
+		return NULL;
+	}
+
+	struct sockaddr_in bind_addr = {.sin_family = AF_INET};
+	int err = bind(device->socket_fd, (const struct sockaddr *)&bind_addr, sizeof(bind_addr));
+	if (err == -1) {
+		PADCONNECT_ERROR(device, "Cannot bind socket");
+		return NULL;
+	}
+
+	struct timeval sockopt_timeout = {0};
+	sockopt_timeout.tv_usec = 1000 * 50;
+	err = setsockopt(device->socket_fd, SOL_SOCKET, SO_RCVTIMEO, &sockopt_timeout, sizeof(sockopt_timeout));
+	if (err == -1) {
+		PADCONNECT_ERROR(device, "Cannot do setsockopt");
+		return NULL;
+	}
+
+	struct sockaddr_in listening_addr = {0};
+	socklen_t listening_addr_len = sizeof(listening_addr);
+	getsockname(device->socket_fd, (struct sockaddr *)&listening_addr, &listening_addr_len);
+
+	while (os_thread_helper_is_running(&device->thread_helper)) {
+		PADCONNECT_INFO(device, "Searching for device");
+
+		int is_found = 0;
+		while (os_thread_helper_is_running(&device->thread_helper) && !is_found) {
+			is_found = padconnect_discover(
+			    PADCONNECT_FEATURE_IMU |
+			        (device->is_left_hand ? PADCONNECT_FEATURE_LEFT_HAND : PADCONNECT_FEATURE_RIGHT_HAND),
+			    ntohs(listening_addr.sin_port));
+		}
+
+		PADCONNECT_INFO(device, "Found device!");
+
+		// Reset to avoid weird shit
+		m_imu_3dof_reset(&device->fusion);
+
+		device->last_packet_timestamp_ns = os_realtime_get_ns();
+		err = 0;
+
+		while (os_thread_helper_is_running(&device->thread_helper) && err >= 0) {
+			if ((os_realtime_get_ns() - device->last_packet_timestamp_ns) / 1000000 > 3000) {
+				PADCONNECT_WARN(device, "Connection lost :(");
+				break;
+			}
+
+			char receive_buffer[64] = {0};
+			struct sockaddr_in recv_addr = {0};
+			socklen_t recv_addr_len = sizeof(recv_addr);
+
+			err = recvfrom(device->socket_fd, receive_buffer, 64, 0, (struct sockaddr *)&recv_addr,
+			               &recv_addr_len);
+			if (err == -1) {
+				err = errno;
+				if (err == EAGAIN) {
+					err = 0;
+				}
+				continue;
+			}
+
+			int packet_type = receive_buffer[0];
+			if (packet_type == PACKET_TYPE_INPUT) {
+				padconnect_handle_input_packet(device, (struct padconnect_input_packet *)receive_buffer,
+				                               &recv_addr);
+			} else if (packet_type == PACKET_TYPE_IMU) {
+				padconnect_handle_imu_packet(device, (struct padconnect_imu_packet *)receive_buffer);
+			} else {
+				PADCONNECT_WARN(device, "Unknown packet!");
+			}
+
+			device->last_packet_timestamp_ns = os_realtime_get_ns();
+		}
+	}
+
+	return NULL;
+}
+
+static xrt_result_t
+padconnect_get_fusion_pose(struct padconnect_device *device,
+                           enum xrt_input_name name,
+                           struct xrt_space_relation *out_relation)
+{
+	struct xrt_vec3 rotation = {1.5707963267948966, 0.0, 0.0};
+	struct xrt_quat rotation_quat = {0};
+	struct xrt_quat output_quat = {0};
+	math_quat_from_euler_angles(&rotation, &rotation_quat);
+	math_quat_rotate(&device->fusion.rot, &rotation_quat, &output_quat);
+	out_relation->pose.orientation = output_quat;
+	out_relation->relation_flags = (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+	                                                               XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
+	return XRT_SUCCESS;
+}
+
+static void
+padconnect_device_destroy(struct xrt_device *xdev)
+{
+	struct padconnect_device *device = padconnect_device(xdev);
+
+	os_thread_helper_destroy(&device->thread_helper);
+	os_mutex_destroy(&device->lock);
+
+	m_imu_3dof_close(&device->fusion);
+
+	close(device->socket_fd);
+
+	free(device);
+}
+
+static xrt_result_t
+padconnect_device_update_inputs(struct xrt_device *xdev)
+{
+	struct padconnect_device *device = padconnect_device(xdev);
+
+	uint64_t now = os_monotonic_get_ns();
+
+	os_mutex_lock(&device->lock);
+
+	device->base.inputs[0].timestamp = now;
+	device->base.inputs[1].timestamp = now;
+	device->base.inputs[2].timestamp = now;
+	device->base.inputs[3].timestamp = now;
+	device->base.inputs[4].timestamp = now;
+	device->base.inputs[5].timestamp = now;
+	device->base.inputs[6].timestamp = now;
+	device->base.inputs[7].timestamp = now;
+
+	os_mutex_unlock(&device->lock);
+
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+padconnect_device_get_tracked_pose(struct xrt_device *xdev,
+                                   enum xrt_input_name name,
+                                   int64_t at_timestamp_ns,
+                                   struct xrt_space_relation *out_relation)
+{
+	struct padconnect_device *device = padconnect_device(xdev);
+	(void)at_timestamp_ns;
+	return padconnect_get_fusion_pose(device, name, out_relation);
+}
+
+struct xrt_device *
+padconnect_device_create(int is_left_hand)
+{
+	enum u_device_alloc_flags flags = (enum u_device_alloc_flags)(U_DEVICE_ALLOC_TRACKING_NONE);
+	struct padconnect_device *device = U_DEVICE_ALLOCATE(struct padconnect_device, flags, 8, 0);
+
+	device->base.name = XRT_DEVICE_INDEX_CONTROLLER;
+	device->base.destroy = padconnect_device_destroy;
+	device->base.update_inputs = padconnect_device_update_inputs;
+	device->base.get_tracked_pose = padconnect_device_get_tracked_pose;
+	device->base.inputs[PADCONNECT_PRIMARY].name = XRT_INPUT_INDEX_GRIP_POSE;
+	device->base.inputs[1].name = XRT_INPUT_DAYDREAM_TOUCHPAD_CLICK;
+	device->base.inputs[2].name = XRT_INPUT_DAYDREAM_BAR_CLICK;
+	device->base.inputs[3].name = XRT_INPUT_DAYDREAM_CIRCLE_CLICK;
+	device->base.inputs[4].name = XRT_INPUT_DAYDREAM_VOLDN_CLICK;
+	device->base.inputs[5].name = XRT_INPUT_DAYDREAM_VOLUP_CLICK;
+	device->base.inputs[6].name = XRT_INPUT_DAYDREAM_TOUCHPAD;
+
+	device->is_left_hand = is_left_hand;
+	snprintf(device->base.str, XRT_DEVICE_NAME_LEN, "PadConnect %s", device->is_left_hand ? "Left" : "Right");
+	snprintf(device->base.serial, XRT_DEVICE_NAME_LEN, "PadConnect %s", device->is_left_hand ? "Left" : "Right");
+
+	device->log_level = debug_get_log_option_padconnect_log();
+
+	m_imu_3dof_init(&device->fusion, M_IMU_3DOF_USE_GRAVITY_DUR_300MS);
+
+	os_thread_helper_init(&device->thread_helper);
+	os_mutex_init(&device->lock);
+
+	int ret = os_thread_helper_start(&device->thread_helper, padconnect_run_thread, device);
+	if (ret != 0) {
+		PADCONNECT_ERROR(device, "Failed to start thread!");
+		padconnect_device_destroy(&device->base);
+		return NULL;
+	}
+
+	device->base.supported.orientation_tracking = true;
+	device->base.supported.position_tracking = false;
+	device->base.device_type =
+	    device->is_left_hand ? XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER : XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
+
+	PADCONNECT_DEBUG(device, "Created device!");
+
+	return &device->base;
+}

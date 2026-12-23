@@ -18,6 +18,15 @@ if(XRT_BUILD_DRIVER_ARDUINO)
 	list(APPEND ENABLED_DRIVERS arduino)
 endif()
 
+if(XRT_BUILD_DRIVER_PADCONNECT)
+	add_library(
+		drv_padconnect STATIC padconnect/padconnect_device.c padconnect/padconnect_interface.h
+				   padconnect/padconnect_prober.c
+		)
+	target_link_libraries(drv_padconnect PRIVATE xrt-interfaces aux_util)
+	list(APPEND ENABLED_DRIVERS padconnect)
+endif()
+
 add_library(drv_cemu STATIC ht_ctrl_emu/ht_ctrl_emu.cpp ht_ctrl_emu/ht_ctrl_emu_interface.h)
 target_link_libraries(drv_cemu PRIVATE xrt-interfaces aux_util)
 list(APPEND ENABLED_HEADSET_DRIVERS drv_cemu)

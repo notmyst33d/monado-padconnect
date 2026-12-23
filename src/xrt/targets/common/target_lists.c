@@ -107,6 +107,10 @@
 #endif
 #endif
 
+#ifdef XRT_BUILD_DRIVER_PADCONNECT
+#include "padconnect/padconnect_interface.h"
+#endif
+
 
 /*!
  * Builders
@@ -235,6 +239,11 @@ xrt_auto_prober_create_func_t target_auto_list[] = {
 #ifdef XRT_BUILD_DRIVER_ARDUINO
     // Before OpenHMD
     arduino_create_auto_prober,
+#endif
+
+#ifdef XRT_BUILD_DRIVER_PADCONNECT
+    // Before OpenHMD
+    padconnect_create_auto_prober,
 #endif
 
 #ifdef XRT_BUILD_DRIVER_DAYDREAM
