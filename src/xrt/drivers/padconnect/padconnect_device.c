@@ -9,6 +9,7 @@
  * @ingroup drv_padconnect
  */
 
+// #include "tracking/t_tracking.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_tracking.h"
@@ -28,6 +29,7 @@
 #include <netinet/in.h>
 #include <stdio.h>
 #include <assert.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -105,6 +107,10 @@ struct padconnect_device
 	struct os_mutex lock;
 	struct m_imu_3dof fusion;
 
+	// struct xrt_frame_context xfctx;
+	// struct xrt_tracked_slam *slam;
+	// struct xrt_slam_sinks *sinks;
+
 	enum u_logging_level log_level;
 };
 
@@ -141,38 +147,40 @@ split_string(char *s, char delim, struct string_part *parts, size_t parts_len)
 	return parts_count;
 }
 
-static int
-padconnect_discover(int required_features, unsigned short connect_to_port)
+static void
+padconnect_discover(struct padconnect_device *device, int required_features, unsigned short connect_to_port)
 {
 	int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (socket_fd < 0) {
-		return 0;
+		return;
 	}
 
-	struct sockaddr_in bind_addr = {0};
-	bind_addr.sin_family = AF_INET;
-	bind_addr.sin_addr.s_addr = 0;
-	bind_addr.sin_port = htons(8083);
+	struct sockaddr_in bind_addr = {
+	    .sin_family = AF_INET,
+	    .sin_addr.s_addr = 0,
+	    .sin_port = htons(8083),
+	};
 
 	int err = bind(socket_fd, (const struct sockaddr *)&bind_addr, sizeof(struct sockaddr_in));
 	if (err == -1) {
 		close(socket_fd);
-		return 0;
+		return;
 	}
 
-	struct timeval sockopt_timeout = {0};
-	sockopt_timeout.tv_sec = 1;
-	err = setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &sockopt_timeout, sizeof(sockopt_timeout));
-	if (err != 0) {
-		close(socket_fd);
-		return 0;
-	}
+	struct pollfd socket_poll = {
+	    .fd = socket_fd,
+	    .events = POLLIN,
+	};
 
-	struct timespec start = {0}, current = {0};
-	clock_gettime(CLOCK_REALTIME, &start);
-	clock_gettime(CLOCK_REALTIME, &current);
+	while (os_thread_helper_is_running(&device->thread_helper) && err != EAGAIN) {
+		err = poll(&socket_poll, 1, 100);
+		if (err == -1) {
+			break;
+		}
+		if (err < 1) {
+			continue;
+		}
 
-	while (err != EAGAIN && current.tv_sec - start.tv_sec < 1) {
 		char buffer[64] = {0};
 		struct sockaddr_in recv_addr = {0};
 		socklen_t recv_addr_len = sizeof(recv_addr);
@@ -201,12 +209,11 @@ padconnect_discover(int required_features, unsigned short connect_to_port)
 		sendto(socket_fd, buf, size, 0, (const struct sockaddr *)&recv_addr, sizeof(recv_addr));
 
 		close(socket_fd);
-		return 1;
+		return;
 	}
 
 	close(socket_fd);
-
-	return 0;
+	return;
 }
 
 static inline struct padconnect_device *
@@ -277,14 +284,6 @@ padconnect_run_thread(void *ptr)
 		return NULL;
 	}
 
-	struct timeval sockopt_timeout = {0};
-	sockopt_timeout.tv_usec = 1000 * 50;
-	err = setsockopt(device->socket_fd, SOL_SOCKET, SO_RCVTIMEO, &sockopt_timeout, sizeof(sockopt_timeout));
-	if (err == -1) {
-		PADCONNECT_ERROR(device, "Cannot do setsockopt");
-		return NULL;
-	}
-
 	struct sockaddr_in listening_addr = {0};
 	socklen_t listening_addr_len = sizeof(listening_addr);
 	getsockname(device->socket_fd, (struct sockaddr *)&listening_addr, &listening_addr_len);
@@ -292,13 +291,17 @@ padconnect_run_thread(void *ptr)
 	while (os_thread_helper_is_running(&device->thread_helper)) {
 		PADCONNECT_INFO(device, "Searching for device");
 
-		int is_found = 0;
-		while (os_thread_helper_is_running(&device->thread_helper) && !is_found) {
-			is_found = padconnect_discover(
-			    PADCONNECT_FEATURE_IMU |
-			        (device->is_left_hand ? PADCONNECT_FEATURE_LEFT_HAND : PADCONNECT_FEATURE_RIGHT_HAND),
-			    ntohs(listening_addr.sin_port));
+		// Stinky
+		static struct os_mutex discover_lock;
+		if (!discover_lock.initialized) {
+			os_mutex_init(&discover_lock);
 		}
+		os_mutex_lock(&discover_lock);
+		padconnect_discover(device,
+		                    PADCONNECT_FEATURE_IMU | (device->is_left_hand ? PADCONNECT_FEATURE_LEFT_HAND
+		                                                                   : PADCONNECT_FEATURE_RIGHT_HAND),
+		                    ntohs(listening_addr.sin_port));
+		os_mutex_unlock(&discover_lock);
 
 		PADCONNECT_INFO(device, "Found device!");
 
@@ -412,8 +415,8 @@ padconnect_device_get_tracked_pose(struct xrt_device *xdev,
 struct xrt_device *
 padconnect_device_create(int is_left_hand)
 {
-	enum u_device_alloc_flags flags = (enum u_device_alloc_flags)(U_DEVICE_ALLOC_TRACKING_NONE);
-	struct padconnect_device *device = U_DEVICE_ALLOCATE(struct padconnect_device, flags, 7, 0);
+	struct padconnect_device *device =
+	    U_DEVICE_ALLOCATE(struct padconnect_device, U_DEVICE_ALLOC_TRACKING_NONE, 7, 0);
 
 	device->base.name = XRT_DEVICE_TOUCH_CONTROLLER_QUEST_2;
 	device->base.destroy = padconnect_device_destroy;
@@ -444,6 +447,18 @@ padconnect_device_create(int is_left_hand)
 		padconnect_device_destroy(&device->base);
 		return NULL;
 	}
+
+	// peeslam
+	// struct t_slam_tracker_config slam_config = {0};
+	// t_slam_fill_default_config(&slam_config);
+	// slam_config.cam_count = 0;
+
+	// int err = t_slam_create(&device->xfctx, &slam_config, &device->slam, &device->sinks);
+	// if (err == -1) {
+	// 	PADCONNECT_ERROR(device, "no peeslam :(");
+	// 	padconnect_device_destroy(&device->base);
+	// 	return NULL;
+	// }
 
 	device->base.supported.orientation_tracking = true;
 	device->base.supported.position_tracking = false;
