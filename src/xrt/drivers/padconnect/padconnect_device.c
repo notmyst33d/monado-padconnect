@@ -289,6 +289,11 @@ padconnect_run_thread(void *ptr)
 	socklen_t listening_addr_len = sizeof(listening_addr);
 	getsockname(device->socket_fd, (struct sockaddr *)&listening_addr, &listening_addr_len);
 
+	struct pollfd socket_poll = {
+	    .fd = device->socket_fd,
+	    .events = POLLIN,
+	};
+
 	while (os_thread_helper_is_running(&device->thread_helper)) {
 		PADCONNECT_INFO(device, "Searching for device");
 
@@ -319,6 +324,14 @@ padconnect_run_thread(void *ptr)
 			if ((os_realtime_get_ns() - device->last_packet_timestamp_ns) / 1000000 > 3000) {
 				PADCONNECT_WARN(device, "Connection lost :(");
 				break;
+			}
+
+			err = poll(&socket_poll, 1, 100);
+			if (err == -1) {
+				break;
+			}
+			if (err < 1) {
+				continue;
 			}
 
 			char receive_buffer[64] = {0};
