@@ -10,6 +10,7 @@
  */
 
 // #include "tracking/t_tracking.h"
+#include "xrt/xrt_compiler.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_tracking.h"
@@ -292,9 +293,12 @@ padconnect_run_thread(void *ptr)
 		PADCONNECT_INFO(device, "Searching for device");
 
 		// Stinky
+		static xrt_atomic_s32_t discover_lock_initialized = 0;
 		static struct os_mutex discover_lock;
-		if (!discover_lock.initialized) {
+		if (!xrt_atomic_s32_load(&discover_lock_initialized)) {
+			PADCONNECT_INFO(device, "Init discover lock");
 			os_mutex_init(&discover_lock);
+			xrt_atomic_s32_store(&discover_lock_initialized, 1);
 		}
 		os_mutex_lock(&discover_lock);
 		padconnect_discover(device,
