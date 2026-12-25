@@ -23,7 +23,7 @@ if(XRT_BUILD_DRIVER_PADCONNECT)
 		drv_padconnect STATIC padconnect/padconnect_device.c padconnect/padconnect_interface.h
 				   padconnect/padconnect_prober.c
 		)
-	target_link_libraries(drv_padconnect PRIVATE xrt-interfaces aux_util)
+	target_link_libraries(drv_padconnect PRIVATE xrt-interfaces aux_util aux_tracking)
 	list(APPEND ENABLED_DRIVERS padconnect)
 endif()
 

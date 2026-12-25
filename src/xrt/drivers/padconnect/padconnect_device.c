@@ -9,7 +9,6 @@
  * @ingroup drv_padconnect
  */
 
-// #include "tracking/t_tracking.h"
 #include "xrt/xrt_compiler.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
@@ -18,11 +17,11 @@
 #include "os/os_time.h"
 #include "os/os_threading.h"
 
-#include "math/m_imu_3dof.h"
-
 #include "util/u_debug.h"
 #include "util/u_device.h"
 #include "util/u_logging.h"
+
+#include "tracking/t_imu.h"
 
 #include "padconnect_interface.h"
 
@@ -106,11 +105,12 @@ struct padconnect_device
 	int64_t last_packet_timestamp_ns;
 
 	struct os_mutex lock;
-	struct m_imu_3dof fusion;
 
 	// struct xrt_frame_context xfctx;
 	// struct xrt_tracked_slam *slam;
 	// struct xrt_slam_sinks *sinks;
+
+	struct imu_fusion *fusion;
 
 	enum u_logging_level log_level;
 };
@@ -228,11 +228,13 @@ padconnect_handle_imu_packet(struct padconnect_device *device, struct padconnect
 {
 	os_mutex_lock(&device->lock);
 
-	// Copying because packet access is unaligned
 	struct xrt_vec3 accelerometer_data = packet->accelerometer_data;
 	struct xrt_vec3 gyroscope_data = packet->gyroscope_data;
 
-	m_imu_3dof_update(&device->fusion, packet->timestamp_ns, &accelerometer_data, &gyroscope_data);
+	uint64_t timestamp = os_monotonic_get_ns(); // TODO: Figure out why using packet timestamps breaks everything
+	struct xrt_vec3 variance = {0};             // TODO: ???
+	imu_fusion_incorporate_gyros_and_accelerometer(device->fusion, timestamp, &gyroscope_data, &variance,
+	                                               &accelerometer_data, &variance, NULL);
 
 	os_mutex_unlock(&device->lock);
 }
@@ -297,7 +299,7 @@ padconnect_run_thread(void *ptr)
 	while (os_thread_helper_is_running(&device->thread_helper)) {
 		PADCONNECT_INFO(device, "Searching for device");
 
-		// Stinky
+		// HACK: Stinky
 		static xrt_atomic_s32_t discover_lock_initialized = 0;
 		static struct os_mutex discover_lock;
 		if (!xrt_atomic_s32_load(&discover_lock_initialized)) {
@@ -313,9 +315,6 @@ padconnect_run_thread(void *ptr)
 		os_mutex_unlock(&discover_lock);
 
 		PADCONNECT_INFO(device, "Found device!");
-
-		// Reset to avoid weird shit
-		m_imu_3dof_reset(&device->fusion);
 
 		device->last_packet_timestamp_ns = os_realtime_get_ns();
 		err = 0;
@@ -366,37 +365,6 @@ padconnect_run_thread(void *ptr)
 }
 
 static xrt_result_t
-padconnect_get_fusion_pose(struct padconnect_device *device,
-                           enum xrt_input_name name,
-                           struct xrt_space_relation *out_relation)
-{
-	// struct xrt_vec3 rotation = {1.5707963267948966, 0.0, 0.0};
-	// struct xrt_quat rotation_quat = {0};
-	// struct xrt_quat output_quat = {0};
-	// math_quat_from_euler_angles(&rotation, &rotation_quat);
-	// math_quat_rotate(&device->fusion.rot, &rotation_quat, &output_quat);
-	out_relation->pose.orientation = device->fusion.rot;
-	out_relation->relation_flags = (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
-	                                                               XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
-	return XRT_SUCCESS;
-}
-
-static void
-padconnect_device_destroy(struct xrt_device *xdev)
-{
-	struct padconnect_device *device = padconnect_device(xdev);
-
-	os_thread_helper_destroy(&device->thread_helper);
-	os_mutex_destroy(&device->lock);
-
-	m_imu_3dof_close(&device->fusion);
-
-	close(device->socket_fd);
-
-	free(device);
-}
-
-static xrt_result_t
 padconnect_device_update_inputs(struct xrt_device *xdev)
 {
 	struct padconnect_device *device = padconnect_device(xdev);
@@ -425,8 +393,44 @@ padconnect_device_get_tracked_pose(struct xrt_device *xdev,
                                    struct xrt_space_relation *out_relation)
 {
 	struct padconnect_device *device = padconnect_device(xdev);
-	(void)at_timestamp_ns;
-	return padconnect_get_fusion_pose(device, name, out_relation);
+
+	os_mutex_lock(&device->lock);
+
+	struct xrt_quat orientation = {0};
+	struct xrt_vec3 angular_velocity = {0};
+	imu_fusion_get_prediction(device->fusion, os_monotonic_get_ns(), &orientation, &angular_velocity);
+
+	os_mutex_unlock(&device->lock);
+
+	math_quat_rotate_derivative(&orientation, &angular_velocity, &out_relation->angular_velocity);
+
+	// Device points from the back by default, its pretty horrible to use so lets rotate it by 45 degrees so it
+	// points from the top
+	struct xrt_vec3 correction_rotation = {1.5707963267948966, 0.0, 0.0};
+	struct xrt_quat correction_rotation_quat = {0};
+	math_quat_from_euler_angles(&correction_rotation, &correction_rotation_quat);
+	math_quat_rotate(&orientation, &correction_rotation_quat, &out_relation->pose.orientation);
+
+	out_relation->relation_flags = (enum xrt_space_relation_flags)(
+	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+	    XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT | XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT);
+
+	return XRT_SUCCESS;
+}
+
+static void
+padconnect_device_destroy(struct xrt_device *xdev)
+{
+	struct padconnect_device *device = padconnect_device(xdev);
+
+	os_thread_helper_destroy(&device->thread_helper);
+	os_mutex_destroy(&device->lock);
+
+	imu_fusion_destroy(device->fusion);
+
+	close(device->socket_fd);
+
+	free(device);
 }
 
 struct xrt_device *
@@ -453,7 +457,7 @@ padconnect_device_create(int is_left_hand)
 
 	device->log_level = debug_get_log_option_padconnect_log();
 
-	m_imu_3dof_init(&device->fusion, M_IMU_3DOF_USE_GRAVITY_DUR_300MS);
+	device->fusion = imu_fusion_create();
 
 	os_thread_helper_init(&device->thread_helper);
 	os_mutex_init(&device->lock);
